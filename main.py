@@ -1,789 +1,320 @@
-"""KenKen solver: cage arc consistency + bitboard hidden singles.
-
-m=2 +/- cages use O(1) bit reflect/shift; m=2 */ use lazily filled
-partner-union tables; m=3 + uses sumset reflect; m=3 * uses packed
-options; m>=4 uses bounds, converting + cages (and, on retry, *)
-to packed options when the tuple space is small. Row/column value
-bitboards give hidden singles and singleton peer removal touching
-only cells still holding the value. Branch on fewest candidates (largest cage on ties), values descending.
-"""
-import os
-
-OP_TABLE = bytes.maketrans(b"+-*/=", b"56789")
-DIGITS = bytes.maketrans(bytes([1, 2, 4, 8, 16, 32, 64, 128]), b"12345678")
-REV = bytes(((i & 1) << 7) | ((i & 2) << 5) | ((i & 4) << 3) | ((i & 8) << 1)
-            | ((i & 16) >> 1) | ((i & 32) >> 3) | ((i & 64) >> 5)
-            | ((i & 128) >> 7) for i in range(256))
-POP = bytes(i.bit_count() for i in range(256))
-VALB = [0] * 129
-BITPOS = [0] * 256
-for _i in range(8):
-    VALB[1 << _i] = _i + 1
-    BITPOS[1 << _i] = _i
-_per_n = {}
-_partner = {}
-_divmask = {}
-_opts3 = {}
-_values_of = [None] * 256
-
-
+import os;OP_TABLE=bytes.maketrans(b"+-*/=",b"56789")
+DIGITS=bytes.maketrans(bytes([1,2,4,8,16,32,64,128]),b"12345678")
+REV=bytes(int(bin(i)[2:].zfill(8)[::-1],2)for i in range(256));POP=bytes(i.bit_count()for i in range(256))
+db=bytes((i&-i).bit_length()for i in range(256));dc=bytes(i.bit_length()for i in range(256))
+dd=[(1<<t)-(1<<(s-1))if 1<=s<=t else 0 for s in range(10)for t in range(10)];VALB=[0]*129;BITPOS=[0]*256
+for bd in range(8):VALB[1<<bd]=bd+1;BITPOS[1<<bd]=bd
+_per_n={};_partner={};_divmask={};_opts3={};_values_of=[None]*256;de=[None]*256
 def per_n(n):
-    hit = _per_n.get(n)
-    if hit is not None:
-        return hit
-    rows = [tuple(r * n + c for c in range(n)) for r in range(n)]
-    cols = [tuple(r * n + c for r in range(n)) for c in range(n)]
-    # per cell: row board base, col bit, col board base, row bit,
-    # row unit, col unit, row index, col unit index
-    board_info = [(r * 9, 1 << c, (n + c) * 9, 1 << r, rows[r], cols[c], r, n + c)
-                  for r in range(n) for c in range(n)]
-    hit = board_info
-    _per_n[n] = hit
-    return hit
-
-
-def partner_tables(op, target, n, conf):
-    key = ((op * 512 + target) * 9 + n) * 2 + conf
-    hit = _partner.get(key)
-    if hit is not None:
-        return hit
-    part_a = [0] * 9
-    part_b = [0] * 9
-    union = 0
-    for a in range(1, n + 1):
-        if op == 7:  # *
-            if target % a:
-                continue
-            b = target // a
-            if b > n or (conf and a == b):
-                continue
-            part_a[b] |= 1 << (a - 1)
-            part_b[a] |= 1 << (b - 1)
-            union |= 1 << (a - 1)
-        else:  # /
-            if a * target <= n and not (conf and a == a * target):
-                b = a * target
-                part_a[b] |= 1 << (a - 1)
-                part_b[a] |= 1 << (b - 1)
-                union |= 1 << (a - 1)
-            if a % target == 0:
-                b = a // target
-                if not (conf and a == b):
-                    part_a[b] |= 1 << (a - 1)
-                    part_b[a] |= 1 << (b - 1)
-                    union |= 1 << (a - 1)
-    hit = ([-1] * 256, [-1] * 256, part_a, part_b, union)
-    _partner[key] = hit
-    return hit
-
-
-def div_mask(target, n):
-    key = (target << 4) | n
-    hit = _divmask.get(key)
-    if hit is None:
-        hit = 0
-        for v in range(1, n + 1):
-            if target % v == 0:
-                hit |= 1 << (v - 1)
-        _divmask[key] = hit
-    return hit
-
-
-def options3_mul(target, n, c01, c02, c12):
-    key = ((((target * 9 + n) * 2 + c01) * 2 + c02) * 2 + c12)
-    hit = _opts3.get(key)
-    if hit is not None:
-        return hit
-    opts = []
-    append = opts.append
-    for a in range(1, n + 1):
-        if target % a:
-            continue
-        rest = target // a
-        ba = 1 << (a - 1)
-        for b in range(1, n + 1):
-            if rest % b:
-                continue
-            c = rest // b
-            if c > n:
-                continue
-            if (c01 and a == b) or (c02 and a == c) or (c12 and b == c):
-                continue
-            append(ba | (1 << (b - 1)) << 8 | (1 << (c - 1)) << 16)
-    _opts3[key] = opts
-    return opts
-
-
-class _Retry(Exception):
-    pass
-
-
-def solve(n, cage_cells, cage_op, cage_target, cage_aux, cage_opts,
-          cell_cage, masks, threshold=1024, node_budget=60, convert_mul=False):
-    ncells = n * n
-    full = (1 << n) - 1
-    board_info = per_n(n)
-    ncages = len(cage_cells)
-    inq = [0] * (ncages + ncells)
-    epoch = [0]
-
-    def propagate(masks, cage_opts, proc, counts, singles, stack):
-        epoch[0] += 1
-        ep = epoch[0]
-        append = stack.append
-        pop = stack.pop
-        cells_l = cage_cells
-        op_l = cage_op
-        target_l = cage_target
-        aux_l = cage_aux
-        cell_cage_l = cell_cage
-        inq_l = inq
-        ncages_l = ncages
-        board_info_l = board_info
-        rev_l = REV
-        valb_l = VALB
-        bitpos_l = BITPOS
-        n_l = n
-        mins = [0] * 5
-        maxs = [0] * 5
-        while stack:
-            item = pop()
-            inq_l[item] = 0
-            if item >= ncages_l:
-                cell = item - ncages_l
-                mask = masks[cell]
-                old = proc[cell]
-                if mask == old:
-                    continue
-                if not mask:
-                    return False
-                proc[cell] = mask
-                removed = old & ~mask
-                rbase, cbit, cbase, rbit, runit, cunit, ru, cu = board_info_l[cell]
-                if removed:
-                    mm = removed
-                    while mm:
-                        b = mm & -mm
-                        mm ^= b
-                        v = valb_l[b]
-                        idx = rbase + v
-                        board = counts[idx] & ~cbit
-                        counts[idx] = board
-                        if not board:
-                            return False
-                        if board & (board - 1) == 0:
-                            sole = runit[bitpos_l[board]]
-                            if masks[sole] & b and masks[sole] != b:
-                                masks[sole] = b
-                                q = ncages_l + sole
-                                if inq_l[q] != ep:
-                                    inq_l[q] = ep
-                                    append(q)
-                                ci2 = cell_cage_l[sole]
-                                if ci2 >= 0 and inq_l[ci2] != ep:
-                                    inq_l[ci2] = ep
-                                    append(ci2)
-                        idx = cbase + v
-                        board = counts[idx] & ~rbit
-                        counts[idx] = board
-                        if not board:
-                            return False
-                        if board & (board - 1) == 0:
-                            sole = cunit[bitpos_l[board]]
-                            if masks[sole] & b and masks[sole] != b:
-                                masks[sole] = b
-                                q = ncages_l + sole
-                                if inq_l[q] != ep:
-                                    inq_l[q] = ep
-                                    append(q)
-                                ci2 = cell_cage_l[sole]
-                                if ci2 >= 0 and inq_l[ci2] != ep:
-                                    inq_l[ci2] = ep
-                                    append(ci2)
-                if mask & (mask - 1) == 0 and old & (old - 1):
-                    if singles[ru] & mask or singles[cu] & mask:
-                        return False
-                    singles[ru] |= mask
-                    singles[cu] |= mask
-                    nmask = ~mask
-                    v = valb_l[mask]
-                    board = counts[rbase + v] & ~cbit
-                    while board:
-                        pb = board & -board
-                        board ^= pb
-                        peer = runit[bitpos_l[pb]]
-                        pm = masks[peer]
-                        if pm & mask:
-                            new = pm & nmask
-                            if not new:
-                                return False
-                            masks[peer] = new
-                            q = ncages_l + peer
-                            if inq_l[q] != ep:
-                                inq_l[q] = ep
-                                append(q)
-                            ci2 = cell_cage_l[peer]
-                            if ci2 >= 0 and inq_l[ci2] != ep:
-                                inq_l[ci2] = ep
-                                append(ci2)
-                    board = counts[cbase + v] & ~rbit
-                    while board:
-                        pb = board & -board
-                        board ^= pb
-                        peer = cunit[bitpos_l[pb]]
-                        pm = masks[peer]
-                        if pm & mask:
-                            new = pm & nmask
-                            if not new:
-                                return False
-                            masks[peer] = new
-                            q = ncages_l + peer
-                            if inq_l[q] != ep:
-                                inq_l[q] = ep
-                                append(q)
-                            ci2 = cell_cage_l[peer]
-                            if ci2 >= 0 and inq_l[ci2] != ep:
-                                inq_l[ci2] = ep
-                                append(ci2)
-                continue
-            ci = item
-            cells = cells_l[ci]
-            m = len(cells)
-            op = op_l[ci]
-            target = target_l[ci]
-            if m == 2:
-                c0, c1 = cells
-                A = masks[c0]
-                B = masks[c1]
-                if op == 5:  # +
-                    rB = rev_l[B]
-                    rA = rev_l[A]
-                    if target <= 9:
-                        s = 9 - target
-                        nA = A & (rB >> s)
-                        nB = B & (rA >> s)
-                    else:
-                        s = target - 9
-                        nA = A & (rB << s)
-                        nB = B & (rA << s)
-                    aux = aux_l[ci]
-                    if aux:  # conf: clear a == b == target/2
-                        nA &= ~aux
-                        nB &= ~aux
-                elif op == 6:  # -
-                    nA = A & ((B >> target) | (B << target))
-                    nB = B & ((A >> target) | (A << target))
-                else:  # * or / partner tables
-                    tab_a, tab_b, part_a, part_b, _u = aux_l[ci]
-                    nA = tab_a[B]
-                    if nA < 0:
-                        nA = 0
-                        mm = B
-                        while mm:
-                            b = mm & -mm
-                            mm ^= b
-                            nA |= part_a[valb_l[b]]
-                        tab_a[B] = nA
-                    nA &= A
-                    nB = tab_b[A]
-                    if nB < 0:
-                        nB = 0
-                        mm = A
-                        while mm:
-                            b = mm & -mm
-                            mm ^= b
-                            nB |= part_b[valb_l[b]]
-                        tab_b[A] = nB
-                    nB &= B
-                if not nA or not nB:
-                    return False
-                if nA != A:
-                    masks[c0] = nA
-                    q = ncages_l + c0
-                    if inq_l[q] != ep:
-                        inq_l[q] = ep
-                        append(q)
-                if nB != B:
-                    masks[c1] = nB
-                    q = ncages_l + c1
-                    if inq_l[q] != ep:
-                        inq_l[q] = ep
-                        append(q)
-                continue
-            if m == 3 and op == 5:  # + : a valid iff target-a in sumset(B,C)
-                c0, c1, c2 = cells
-                A = masks[c0]
-                B = masks[c1]
-                C = masks[c2]
-                # sumset bits: bit s set iff s = x + y, x in X, y in Y
-                sBC = 0
-                mm = B
-                while mm:
-                    b = mm & -mm
-                    mm ^= b
-                    sBC |= C << valb_l[b]
-                sAC = 0
-                mm = A
-                while mm:
-                    b = mm & -mm
-                    mm ^= b
-                    sAC |= C << valb_l[b]
-                sAB = 0
-                mm = A
-                while mm:
-                    b = mm & -mm
-                    mm ^= b
-                    sAB |= B << valb_l[b]
-                # reflect: value a kept iff bit (target-a) of sumset set;
-                # rev16(s) has bit (16-s); shift so bit (a-1) aligns
-                if target <= 17:
-                    sh = 17 - target
-                    nA = A & (((rev_l[sBC & 255] << 8) | rev_l[sBC >> 8]) >> sh)
-                    nB = B & (((rev_l[sAC & 255] << 8) | rev_l[sAC >> 8]) >> sh)
-                    nC = C & (((rev_l[sAB & 255] << 8) | rev_l[sAB >> 8]) >> sh)
-                else:
-                    sh = target - 17
-                    nA = A & (((rev_l[sBC & 255] << 8) | rev_l[sBC >> 8]) << sh)
-                    nB = B & (((rev_l[sAC & 255] << 8) | rev_l[sAC >> 8]) << sh)
-                    nC = C & (((rev_l[sAB & 255] << 8) | rev_l[sAB >> 8]) << sh)
-                if not nA or not nB or not nC:
-                    return False
-                if nA != A:
-                    masks[c0] = nA
-                    q = ncages_l + c0
-                    if inq_l[q] != ep:
-                        inq_l[q] = ep
-                        append(q)
-                if nB != B:
-                    masks[c1] = nB
-                    q = ncages_l + c1
-                    if inq_l[q] != ep:
-                        inq_l[q] = ep
-                        append(q)
-                if nC != C:
-                    masks[c2] = nC
-                    q = ncages_l + c2
-                    if inq_l[q] != ep:
-                        inq_l[q] = ep
-                        append(q)
-                continue
-            opts = cage_opts[ci]
-            if opts is None:
-                # big cage bounds (+ or *)
-                changed = True
-                while changed:
-                    changed = False
-                    if op == 5:
-                        smin = 0
-                        smax = 0
-                        min_mn = 9
-                        max_mx = 0
-                        for i, cell in enumerate(cells):
-                            mask = masks[cell]
-                            mn = valb_l[mask & -mask]
-                            mx = mask.bit_length()
-                            mins[i] = mn
-                            maxs[i] = mx
-                            smin += mn
-                            smax += mx
-                            if mn < min_mn:
-                                min_mn = mn
-                            if mx > max_mx:
-                                max_mx = mx
-                        if smin > target or smax < target:
-                            return False
-                        if target - smax + max_mx <= 1 and target - smin + min_mn >= n_l:
-                            break
-                        for i, cell in enumerate(cells):
-                            lo = target - (smax - maxs[i])
-                            hi = target - (smin - mins[i])
-                            if lo < 1:
-                                lo = 1
-                            if hi > n_l:
-                                hi = n_l
-                            if lo > hi:
-                                return False
-                            mask = masks[cell]
-                            new = mask & ((1 << hi) - (1 << (lo - 1)))
-                            if not new:
-                                return False
-                            if new != mask:
-                                masks[cell] = new
-                                changed = True
-                                q = ncages_l + cell
-                                if inq_l[q] != ep:
-                                    inq_l[q] = ep
-                                    append(q)
-                    else:
-                        pmin = 1
-                        pmax = 1
-                        min_mn = 9
-                        max_mx = 0
-                        for i, cell in enumerate(cells):
-                            mask = masks[cell]
-                            mn = valb_l[mask & -mask]
-                            mx = mask.bit_length()
-                            mins[i] = mn
-                            maxs[i] = mx
-                            pmin *= mn
-                            pmax *= mx
-                            if mn < min_mn:
-                                min_mn = mn
-                            if mx > max_mx:
-                                max_mx = mx
-                        if pmin > target or pmax < target:
-                            return False
-                        if target // (pmin // min_mn) >= n_l and \
-                                -(-target // (pmax // max_mx)) <= 1:
-                            break
-                        for i, cell in enumerate(cells):
-                            hi = target // (pmin // mins[i])
-                            lo = -(-target // (pmax // maxs[i]))
-                            if lo < 1:
-                                lo = 1
-                            if hi > n_l:
-                                hi = n_l
-                            if lo > hi:
-                                return False
-                            mask = masks[cell]
-                            new = mask & ((1 << hi) - (1 << (lo - 1)))
-                            if not new:
-                                return False
-                            if new != mask:
-                                masks[cell] = new
-                                changed = True
-                                q = ncages_l + cell
-                                if inq_l[q] != ep:
-                                    inq_l[q] = ep
-                                    append(q)
-                continue
-            # options GAC (m3 *, converted big cages)
-            allowed = 0
-            shift = 0
-            for cell in cells:
-                allowed |= masks[cell] << shift
-                shift += 8
-            forbidden = ~allowed
-            kept = [o for o in opts if not o & forbidden]
-            if not kept:
-                return False
-            if len(kept) == len(opts):
-                continue
-            cage_opts[ci] = kept
-            union = 0
-            for o in kept:
-                union |= o
-            shift = 0
-            for cell in cells:
-                mask = masks[cell]
-                new = mask & (union >> shift) & 255
-                if not new:
-                    return False
-                if new != mask:
-                    masks[cell] = new
-                    q = ncages_l + cell
-                    if inq_l[q] != ep:
-                        inq_l[q] = ep
-                        append(q)
-                shift += 8
-        return True
-
-    nodes = [0]
-
-    def search(masks, cage_opts, proc, counts, singles):
-        nodes[0] += 1
-        if nodes[0] > node_budget:
-            raise _Retry
-        best = -1
-        best_cnt = 99
-        best_mask = 0
-        best_deg = -1
-        for cell, mask in enumerate(masks):
-            cnt = POP[mask]
-            if 1 < cnt <= best_cnt:
-                ci = cell_cage[cell]
-                deg = len(cage_cells[ci]) if ci >= 0 else 1
-                if cnt < best_cnt or deg > best_deg:
-                    best_cnt = cnt
-                    best = cell
-                    best_mask = mask
-                    best_deg = deg
-        if best < 0:
-            return masks
-        mm = best_mask
-        while mm:
-            b = 1 << (mm.bit_length() - 1)
-            mm ^= b
-            new_masks = masks[:]
-            new_masks[best] = b
-            new_opts = cage_opts[:]
-            new_proc = proc[:]
-            new_counts = counts[:]
-            new_singles = singles[:]
-            stack = []
-            ci = cell_cage[best]
-            if ci >= 0:
-                inq[ci] = epoch[0] + 1
-                stack.append(ci)
-            q = ncages + best
-            inq[q] = epoch[0] + 1
-            stack.append(q)
-            if propagate(new_masks, new_opts, new_proc, new_counts,
-                         new_singles, stack):
-                got = search(new_masks, new_opts, new_proc, new_counts,
-                             new_singles)
-                if got is not None:
-                    return got
-        return None
-
-    proc = [full] * ncells
-    counts = [(1 << n) - 1] * (18 * n)
-    singles = [0] * (2 * n)
-    # initial stack: largest cages at the bottom, m=2 popped first,
-    # given cells on top (popped before any cage)
-    buckets = [[], [], [], []]
-    for ci in range(ncages):
-        buckets[len(cage_cells[ci]) - 2].append(ci)
-        inq[ci] = 1
-    stack = buckets[3] + buckets[2] + buckets[1] + buckets[0]
-    for cell, mask in enumerate(masks):
-        if mask != full:
-            q = ncages + cell
-            inq[q] = 1
-            stack.append(q)
-    if not propagate(masks, cage_opts, proc, counts, singles, stack):
-        return None
-    # convert big cages to options if space small
-    stack = []
-    for ci in range(ncages):
-        cells = cage_cells[ci]
-        if cage_opts[ci] is not None or len(cells) < 4:
-            continue
-        op = cage_op[ci]
-        if op == 7 and not convert_mul:
-            continue
-        space = 1
-        for cell in cells:
-            space *= POP[masks[cell]]
-        if space > threshold:
-            continue
-        target = cage_target[ci]
-        m = len(cells)
-        vals = []
-        for cell in cells:
-            mask = masks[cell]
-            vt = _values_of[mask]
-            if vt is None:
-                vt = tuple(v for v in range(1, 9) if mask >> (v - 1) & 1)
-                _values_of[mask] = vt
-            vals.append(vt)
-        rc = [(cell // n, cell % n) for cell in cells]
-        confs = [[j for j in range(i) if rc[j][0] == rc[i][0] or rc[j][1] == rc[i][1]]
-                 for i in range(m)]
-        opts = []
-        cur = [0] * m
-        if op == 5:
-            def rec(pos, rem, code, m=m, vals=vals, confs=confs, cur=cur,
-                    opts=opts, n=n):
-                if pos == m:
-                    if rem == 0:
-                        opts.append(code)
-                    return
-                left = m - pos - 1
-                lo = rem - left * n
-                hi = rem - left
-                for v in vals[pos]:
-                    if v < lo or v > hi:
-                        continue
-                    for j in confs[pos]:
-                        if cur[j] == v:
-                            break
-                    else:
-                        cur[pos] = v
-                        rec(pos + 1, rem - v, code | (1 << (8 * pos + v - 1)))
-        else:
-            powers = [n ** i for i in range(m)]
-
-            def rec(pos, rem, code, m=m, vals=vals, confs=confs, cur=cur,
-                    opts=opts, powers=powers):
-                if pos == m:
-                    if rem == 1:
-                        opts.append(code)
-                    return
-                lo = -(-rem // powers[m - pos - 1])
-                for v in vals[pos]:
-                    if v < lo or v > rem or rem % v:
-                        continue
-                    for j in confs[pos]:
-                        if cur[j] == v:
-                            break
-                    else:
-                        cur[pos] = v
-                        rec(pos + 1, rem // v, code | (1 << (8 * pos + v - 1)))
-        rec(0, target, 0)
-        if not opts:
-            return None
-        cage_opts[ci] = opts
-        union = 0
-        for o in opts:
-            union |= o
-        for i, cell in enumerate(cells):
-            new = masks[cell] & (union >> (8 * i)) & 255
-            if new != masks[cell]:
-                masks[cell] = new
-                q = ncages + cell
-                inq[q] = epoch[0] + 1
-                stack.append(q)
-        inq[ci] = epoch[0] + 1
-        stack.append(ci)
-    if stack and not propagate(masks, cage_opts, proc, counts, singles, stack):
-        return None
-    return search(masks, cage_opts, proc, counts, singles)
-
-
+ D=_per_n.get(n)
+ if D is not None:return D
+ b3=[tuple(range(r*n,(r+1)*n))for r in range(n)];df=list(zip(*b3))
+ bv=[(r*9,1<<c,(n+c)*9,1<<r,b3[r],df[c],r,n+c)for r in range(n)for c in range(n)];D=bv;_per_n[n]=D;return D
+def partner_tables(F,d,n,ak):
+ ac=((F*512+d)*9+n)*2+ak;D=_partner.get(ac)
+ if D is not None:return D
+ ar=[0]*9;at=[0]*9;w=0
+ for a in range(1,n+1):
+  if F==7:
+   if d%a:continue
+   b=d//a
+   if b>n or(ak and a==b):continue
+   ar[b]|=1<<(a-1);at[a]|=1<<(b-1);w|=1<<(a-1)
+  else:
+   if a*d<=n and not(ak and a==a*d):b=a*d;ar[b]|=1<<(a-1);at[a]|=1<<(b-1);w|=1<<(a-1)
+   if a%d==0:
+    b=a//d
+    if not(ak and a==b):ar[b]|=1<<(a-1);at[a]|=1<<(b-1);w|=1<<(a-1)
+ D=([-1]*256,[-1]*256,ar,at,w);_partner[ac]=D;return D
+def div_mask(d,n):
+ ac=(d<<4)|n;D=_divmask.get(ac)
+ if D is None:D=sum(1<<(v-1)for v in range(1,n+1)if d%v==0);_divmask[ac]=D
+ return D
+def options3_mul(d,n,b4,b5,b6):
+ ac=((((d*9+n)*2+b4)*2+b5)*2+b6);D=_opts3.get(ac)
+ if D is not None:return D
+ H=[];G=H.append
+ for a in range(1,n+1):
+  if d%a:continue
+  b7=d//a;dg=1<<(a-1)
+  for b in range(1,n+1):
+   if b7%b:continue
+   c=b7//b
+   if c>n:continue
+   if(b4 and a==b)or(b5 and a==c)or(b6 and b==c):continue
+   G(dg|(1<<(b-1))<<8|(1<<(c-1))<<16)
+ _opts3[ac]=H;return H
+class _Retry(Exception):pass
+def solve(n,Q,ad,ae,al,I,af,U,e,b8=256,b9=60,ca=False):
+ ag=n*n;a2=(1<<n)-1;bv=per_n(n);be=len(Q);am=[0]*(be+ag);cb=U;au=[0]
+ def propagate(e,I,ah,R,V,M):
+  au[0]+=1;ai=au[0];G=M.append;dh=M.pop;di=Q;ds=ad;dj=af;bw=ae;cc=al;dt=U;X=am;du=be;cd=ag;bf=cb;dk=bv;L=REV
+  av=VALB;ce=db;cf=dc;cg=dd;ch=de;bg=BITPOS;aw=n;bh=[0]*5;bi=[0]*5
+  while M:
+   T=dh();X[T]=0
+   if T<cd:
+    g=T;h=e[g];ci=ah[g]
+    if h==ci:continue
+    if not h:return False
+    ah[g]=h;bj=ci& ~h;cj,ck,cl,cm,cn,co,cp,cq=dk[g]
+    if bj:
+     bk=ch[bj]
+     if bk is None:bk=tuple((v,1<<(v-1))for v in range(1,9)if bj>>(v-1)&1);ch[bj]=bk
+     for v,b in bk:
+      a3=cj+v;x=R[a3]& ~ck;R[a3]=x
+      if x&(x-1)==0:
+       if not x:return False
+       Y=cn[bg[x]];a4=e[Y]
+       if a4!=b and a4&b:
+        e[Y]=b;G(Y);E=bf[Y]
+        if E>=0 and X[E]!=ai:X[E]=ai;G(E)
+      a3=cl+v;x=R[a3]& ~cm;R[a3]=x
+      if x&(x-1)==0:
+       if not x:return False
+       Y=co[bg[x]];a4=e[Y]
+       if a4!=b and a4&b:
+        e[Y]=b;G(Y);E=bf[Y]
+        if E>=0 and X[E]!=ai:X[E]=ai;G(E)
+    if h&(h-1)==0:
+     if V[cp]&h or V[cq]&h:return False
+     V[cp]|=h;V[cq]|=h;cr= ~h;v=av[h];x=R[cj+v]& ~ck
+     while x:
+      a5=x&-x;x^=a5;Z=cn[bg[a5]];a6=e[Z]
+      if a6&h:
+       y=a6&cr
+       if not y:return False
+       e[Z]=y;G(Z);E=bf[Z]
+       if E>=0 and X[E]!=ai:X[E]=ai;G(E)
+     x=R[cl+v]& ~cm
+     while x:
+      a5=x&-x;x^=a5;Z=co[bg[a5]];a6=e[Z]
+      if a6&h:
+       y=a6&cr
+       if not y:return False
+       e[Z]=y;G(Z);E=bf[Z]
+       if E>=0 and X[E]!=ai:X[E]=ai;G(E)
+    continue
+   p=T-cd;q=di[p];ax=dj[p]
+   if ax<4:
+    N,O=q;A=e[N];B=e[O]
+    if ax<2:
+     P=cc[p];S=P&15
+     if ax:J=A&(L[B]<<S);K=B&(L[A]<<S)
+     else:J=A&(L[B]>>S);K=B&(L[A]>>S)
+     P>>=4
+     if P:J&= ~P;K&= ~P
+    elif ax==2:d=bw[p];J=A&((B>>d)|(B<<d));K=B&((A>>d)|(A<<d))
+    else:
+     cs,ct,ar,at,dv=cc[p];J=cs[B]
+     if J<0:
+      J=0;u=B
+      while u:b=u&-u;u^=b;J|=ar[av[b]]
+      cs[B]=J
+     J&=A;K=ct[A]
+     if K<0:
+      K=0;u=A
+      while u:b=u&-u;u^=b;K|=at[av[b]]
+      ct[A]=K
+     K&=B
+    if not J or not K:return False
+    if J!=A:e[N]=J;G(N)
+    if K!=B:e[O]=K;G(O)
+    continue
+   if ax==4:
+    d=bw[p];N,O,an=q;A=e[N];B=e[O];C=e[an];a7=0;u=B
+    while u:b=u&-u;u^=b;a7|=C<<av[b]
+    a8=0;u=A
+    while u:b=u&-u;u^=b;a8|=C<<av[b]
+    a9=0;u=A
+    while u:b=u&-u;u^=b;a9|=B<<av[b]
+    if d<=17:
+     S=17-d;J=A&(((L[a7&255]<<8)|L[a7>>8])>>S);K=B&(((L[a8&255]<<8)|L[a8>>8])>>S);bl=C&(((L[a9&255]<<8)|L[a9>>8])>>S)
+    else:
+     S=d-17;J=A&(((L[a7&255]<<8)|L[a7>>8])<<S);K=B&(((L[a8&255]<<8)|L[a8>>8])<<S);bl=C&(((L[a9&255]<<8)|L[a9>>8])<<S)
+    if not J or not K or not bl:return False
+    if J!=A:e[N]=J;G(N)
+    if K!=B:e[O]=K;G(O)
+    if bl!=C:e[an]=bl;G(an)
+    continue
+   H=I[p]
+   if H is None:
+    d=bw[p];bm=True
+    while bm:
+     bm=False
+     if ax==5:
+      bn=0;bo=0;ao=9;ap=0
+      for i,g in enumerate(q):
+       h=e[g];aa=ce[h];ab=cf[h];bh[i]=aa;bi[i]=ab;bn+=aa;bo+=ab
+       if aa<ao:ao=aa
+       if ab>ap:ap=ab
+      if bn>d or bo<d:return False
+      if d-bo+ap<=1 and d-bn+ao>=aw:break
+      for i,g in enumerate(q):
+       s=d-(bo-bi[i]);t=d-(bn-bh[i])
+       if s<1:s=1
+       if t>aw:t=aw
+       if s>t:return False
+       h=e[g];y=h&cg[s*10+t]
+       if not y:return False
+       if y!=h:e[g]=y;bm=True;G(g)
+     else:
+      bp=1;bq=1;ao=9;ap=0
+      for i,g in enumerate(q):
+       h=e[g];aa=ce[h];ab=cf[h];bh[i]=aa;bi[i]=ab;bp*=aa;bq*=ab
+       if aa<ao:ao=aa
+       if ab>ap:ap=ab
+      if bp>d or bq<d:return False
+      if d//(bp//ao)>=aw and-(-d//(bq//ap))<=1:break
+      for i,g in enumerate(q):
+       t=d//(bp//bh[i]);s=-(-d//(bq//bi[i]))
+       if s<1:s=1
+       if t>aw:t=aw
+       if s>t:return False
+       h=e[g];y=h&cg[s*10+t]
+       if not y:return False
+       if y!=h:e[g]=y;bm=True;G(g)
+    continue
+   cu=0;ba=0
+   for g in q:cu|=e[g]<<ba;ba+=8
+   dl= ~cu;br=[o for o in H if not o&dl]
+   if not br:return False
+   if len(br)==len(H):continue
+   I[p]=br;w=0
+   for o in br:w|=o
+   ba=0
+   for g in q:
+    h=e[g];y=h&(w>>ba)&255
+    if not y:return False
+    if y!=h:e[g]=y;G(g)
+    ba+=8
+  return True
+ cv=[0]
+ def search(e,I,ah,R,V):
+  cv[0]+=1
+  if cv[0]>b9:raise _Retry
+  ay=-1;bx=99;cw=0;cx=-1
+  for g,h in enumerate(e):
+   by=POP[h]
+   if 1<by<=bx:
+    p=U[g];cy=len(Q[p-ag])if p>=0 else 1
+    if by<bx or cy>cx:bx=by;ay=g;cw=h;cx=cy
+  if ay<0:return e
+  u=cw
+  while u:
+   b=1<<(u.bit_length()-1);u^=b;bz=e[:];bz[ay]=b;cz=I[:];c0=ah[:];c1=R[:];c2=V[:];M=[];p=cb[ay]
+   if p>=0:am[p]=au[0]+1;M.append(p)
+   am[ay]=au[0]+1;M.append(ay)
+   if propagate(bz,cz,c0,c1,c2,M):
+    c3=search(bz,cz,c0,c1,c2)
+    if c3 is not None:return c3
+  return None
+ ah=[a2]*ag;R=[(1<<n)-1]*(18*n);V=[0]*(2*n);bb=[[],[],[],[]]
+ for p in range(be):bb[len(Q[p])-2].append(ag+p);am[ag+p]=1
+ M=bb[3]+bb[2]+bb[1]+bb[0]
+ for g,h in enumerate(e):
+  if h!=a2:am[g]=1;M.append(g)
+ if not propagate(e,I,ah,R,V,M):return None
+ if not any(h&(h-1)for h in e):return e
+ M=[]
+ for p in range(be):
+  q=Q[p]
+  if I[p]is not None or len(q)<4:continue
+  F=ad[p]
+  if F==7 and not ca:continue
+  c4=1
+  for g in q:c4*=POP[e[g]]
+  if c4>b8:continue
+  d=ae[p];m=len(q);aq=[]
+  for g in q:
+   h=e[g];bs=_values_of[h]
+   if bs is None:bs=tuple(v for v in range(1,9)if h>>(v-1)&1);_values_of[h]=bs
+   aq.append(bs)
+  bt=[(g//n,g%n)for g in q];az=[[j for j in range(i)if bt[j][0]==bt[i][0]or bt[j][1]==bt[i][1]]for i in range(m)]
+  H=[];aj=[0]*m
+  if F==5:
+   def rec(l,W,bc,m=m,aq=aq,az=az,aj=aj,H=H,n=n):
+    if l==m:
+     if W==0:H.append(bc)
+     return
+    c5=m-l-1;s=W-c5*n;t=W-c5
+    for v in aq[l]:
+     if v<s or v>t:continue
+     for j in az[l]:
+      if aj[j]==v:break
+     else:aj[l]=v;rec(l+1,W-v,bc|(1<<(8*l+v-1)))
+  else:
+   b0=[n**i for i in range(m)]
+   def rec(l,W,bc,m=m,aq=aq,az=az,aj=aj,H=H,b0=b0):
+    if l==m:
+     if W==1:H.append(bc)
+     return
+    s=-(-W//b0[m-l-1])
+    for v in aq[l]:
+     if v<s or v>W or W%v:continue
+     for j in az[l]:
+      if aj[j]==v:break
+     else:aj[l]=v;rec(l+1,W//v,bc|(1<<(8*l+v-1)))
+  rec(0,d,0)
+  if not H:return None
+  I[p]=H;w=0
+  for o in H:w|=o
+  for i,g in enumerate(q):
+   y=e[g]&(w>>(8*i))&255
+   if y!=e[g]:e[g]=y;am[g]=au[0]+1;M.append(g)
+  am[ag+p]=au[0]+1;M.append(ag+p)
+ if M and not propagate(e,I,ah,R,V,M):return None
+ return search(e,I,ah,R,V)
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    name = os.listdir(in_dir)[0]
-    with open(os.path.join(in_dir, name), "rb") as f:
-        data = f.read()
-    nums = list(map(int, data.translate(OP_TABLE).split()))
-    pos = 1
-    total = nums[0]
-    answers = []
-    for _ in range(total):
-        n = nums[pos]
-        k = nums[pos + 1]
-        pos += 2
-        full = (1 << n) - 1
-        masks = [full] * (n * n)
-        cage_cells = []
-        cage_op = []
-        cage_target = []
-        cage_aux = []
-        cage_opts = []
-        cell_cage = [-1] * (n * n)
-        givens = 0
-        for _ in range(k):
-            op = nums[pos]
-            target = nums[pos + 1]
-            m = nums[pos + 2]
-            pos += 3
-            if m == 1:
-                cell = nums[pos] * n + nums[pos + 1]
-                pos += 2
-                masks[cell] = 1 << (target - 1)
-                givens += 1
-                continue
-            ci = len(cage_cells)
-            if m == 2:
-                r0 = nums[pos]
-                c0 = nums[pos + 1]
-                r1 = nums[pos + 2]
-                c1 = nums[pos + 3]
-                pos += 4
-                cells = (r0 * n + c0, r1 * n + c1)
-                cell_cage[cells[0]] = ci
-                cell_cage[cells[1]] = ci
-                conf = (r0 == r1 or c0 == c1)
-                if op == 5:
-                    lo = target - n
-                    hi = target - 1
-                    if lo < 1:
-                        lo = 1
-                    if hi > n:
-                        hi = n
-                    union = (1 << hi) - (1 << (lo - 1)) if lo <= hi else 0
-                    aux = (1 << (target // 2 - 1)) if conf and target % 2 == 0 \
-                        and 1 <= target // 2 <= n else 0
-                elif op == 6:
-                    union = ((1 << (n - target)) - 1) | (full & ~((1 << target) - 1)) \
-                        if target < n else 0
-                    aux = 0
-                else:
-                    aux = partner_tables(op, target, n, conf)
-                    union = aux[4]
-                cage_cells.append(cells)
-                cage_op.append(op)
-                cage_target.append(target)
-                cage_aux.append(aux)
-                cage_opts.append(None)
-                masks[cells[0]] &= union
-                masks[cells[1]] &= union
-            elif m == 3:
-                r0 = nums[pos]
-                c0 = nums[pos + 1]
-                r1 = nums[pos + 2]
-                c1 = nums[pos + 3]
-                r2 = nums[pos + 4]
-                c2 = nums[pos + 5]
-                pos += 6
-                cells = (r0 * n + c0, r1 * n + c1, r2 * n + c2)
-                for cell in cells:
-                    cell_cage[cell] = ci
-                if op == 5:
-                    lo = target - 2 * n
-                    hi = target - 2
-                    if lo < 1:
-                        lo = 1
-                    if hi > n:
-                        hi = n
-                    union = (1 << hi) - (1 << (lo - 1)) if lo <= hi else 0
-                    cage_opts.append(None)
-                else:
-                    union = div_mask(target, n)
-                    cage_opts.append(options3_mul(
-                        target, n,
-                        r0 == r1 or c0 == c1, r0 == r2 or c0 == c2,
-                        r1 == r2 or c1 == c2))
-                cage_cells.append(cells)
-                cage_op.append(op)
-                cage_target.append(target)
-                cage_aux.append(0)
-                for cell in cells:
-                    masks[cell] &= union
-            else:
-                cells = []
-                for _ in range(m):
-                    cells.append(nums[pos] * n + nums[pos + 1])
-                    pos += 2
-                cells = tuple(cells)
-                for cell in cells:
-                    cell_cage[cell] = ci
-                if op == 5:
-                    lo = target - (m - 1) * n
-                    hi = target - (m - 1)
-                    if lo < 1:
-                        lo = 1
-                    if hi > n:
-                        hi = n
-                    union = (1 << hi) - (1 << (lo - 1)) if lo <= hi else 0
-                    aux = 0
-                else:
-                    union = div_mask(target, n)
-                    aux = union
-                cage_cells.append(cells)
-                cage_op.append(op)
-                cage_target.append(target)
-                cage_aux.append(aux)
-                cage_opts.append(None)
-                for cell in cells:
-                    masks[cell] &= union
-        if givens == n * n:
-            answers.append(bytes(masks).translate(DIGITS))
-            continue
-        try:
-            solved = solve(n, cage_cells, cage_op, cage_target, cage_aux,
-                           cage_opts, cell_cage, masks[:])
-        except _Retry:
-            solved = solve(n, cage_cells, cage_op, cage_target, cage_aux,
-                           cage_opts, cell_cage, masks[:],
-                           threshold=1 << 62, node_budget=1 << 62,
-                           convert_mul=True)
-        answers.append(bytes(solved).translate(DIGITS))
-    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-    with open(os.path.join(out_dir, out_name), "wb") as f:
-        f.write(b"\n".join(answers) + b"\n")
-
-
+ c6=os.environ.get("MAKEFUN_INPUT_DIR","/input");dm=os.environ.get("MAKEFUN_OUTPUT_DIR","/output")
+ bu=os.listdir(c6)[0]
+ with open(os.path.join(c6,bu),"rb")as f:dn=f.read()
+ z=list(map(int,dn.translate(OP_TABLE).split()));do=partner_tables;c7=div_mask;dp=options3_mul;c8=solve;l=1
+ dq=z[0];b1=[]
+ for _ in range(dq):
+  n=z[l];k=z[l+1];l+=2;a2=(1<<n)-1;e=[a2]*(n*n);Q=[];ad=[];ae=[];al=[];I=[];af=[];U=[-1]*(n*n);c9=0
+  for _ in range(k):
+   F=z[l];d=z[l+1];m=z[l+2];l+=3
+   if m==1:g=z[l]*n+z[l+1];l+=2;e[g]=1<<(d-1);c9+=1;continue
+   p=len(Q)
+   if m==2:
+    a0=z[l];N=z[l+1];a1=z[l+2];O=z[l+3];l+=4;q=(a0*n+N,a1*n+O);T=n*n+p;U[q[0]]=T;U[q[1]]=T;ak=(a0==a1 or N==O)
+    if F==5:
+     s=d-n;t=d-1
+     if s<1:s=1
+     if t>n:t=n
+     w=(1<<t)-(1<<(s-1))if s<=t else 0;P=abs(9-d)+((((1<<(d//2-1))if ak and d%2==0 and 1<=d//2<=n else 0))<<4)
+    elif F==6:w=((1<<(n-d))-1)|(a2& ~((1<<d)-1))if d<n else 0;P=0
+    else:P=do(F,d,n,ak);w=P[4]
+    Q.append(q);ad.append(F);ae.append(d);al.append(P);I.append(None)
+    af.append(0 if d<=9 else 1)if F==5 else af.append(2 if F==6 else 3);e[q[0]]&=w;e[q[1]]&=w
+   elif m==3:
+    a0=z[l];N=z[l+1];a1=z[l+2];O=z[l+3];b2=z[l+4];an=z[l+5];l+=6;q=(a0*n+N,a1*n+O,b2*n+an);T=n*n+p
+    for g in q:U[g]=T
+    if F==5:
+     s=d-2*n;t=d-2
+     if s<1:s=1
+     if t>n:t=n
+     w=(1<<t)-(1<<(s-1))if s<=t else 0;I.append(None)
+    else:w=c7(d,n);I.append(dp(d,n,a0==a1 or N==O,a0==b2 or N==an,a1==b2 or O==an))
+    Q.append(q);ad.append(F);ae.append(d);al.append(0);af.append(4 if F==5 else 7)
+    for g in q:e[g]&=w
+   else:
+    q=[]
+    for _ in range(m):q.append(z[l]*n+z[l+1]);l+=2
+    q=tuple(q);T=n*n+p
+    for g in q:U[g]=T
+    if F==5:
+     s=d-(m-1)*n;t=d-(m-1)
+     if s<1:s=1
+     if t>n:t=n
+     w=(1<<t)-(1<<(s-1))if s<=t else 0;P=0
+    else:w=c7(d,n);P=w
+    Q.append(q);ad.append(F);ae.append(d);al.append(P);I.append(None);af.append(5 if F==5 else 6)
+    for g in q:e[g]&=w
+  if c9==n*n:b1.append(bytes(e).translate(DIGITS));continue
+  try:da=c8(n,Q,ad,ae,al,I,af,U,e[:])
+  except _Retry:da=c8(n,Q,ad,ae,al,I,af,U,e[:],b8=1<<62,b9=1<<62,ca=True)
+  b1.append(bytes(da).translate(DIGITS))
+ dr=bu[:-3]+".out"if bu.endswith(".in")else bu+".out"
+ with open(os.path.join(dm,dr),"wb")as f:f.write(b"\n".join(b1)+b"\n")
 main()
